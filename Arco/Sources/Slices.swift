@@ -534,6 +534,14 @@ final class SliceStore: @unchecked Sendable {
         return (c.number, c.ms(c.written))
     }
 
+    /// How far a renderer at `positionMs` of slice `number` is behind what is written, over the slices in between (per track it can be
+    /// a whole track behind: 26 Oct 2026). Nil when that slice is gone.
+    func behindMs(slice number: Int, at positionMs: Int) -> Int? {
+        lock.lock(); defer { lock.unlock() }
+        guard let c = current, slices[number] != nil, number <= c.number else { return nil }
+        return slices.values.filter { $0.number >= number && $0.number <= c.number }.reduce(0) { $0 + $1.ms($1.written) } - positionMs
+    }
+
     /// Whether a run is still the one being written (a superseded one must not go to Roon any more).
     func isCurrent(_ s: Slice) -> Bool { lock.lock(); defer { lock.unlock() }; return current === s }
 

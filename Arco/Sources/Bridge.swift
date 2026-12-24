@@ -360,6 +360,7 @@ final class Bridge: ObservableObject {
         // A new session's slices are numbered from 1 again (a new SliceStore): what was counted in slices goes back too (ronde 0
         // of the review, 14 Nov 2026 — a second session on a Linn never pressed Next again, its slices stayed below geduwdNa).
         geduwdNa = 0; ingevoegdTot = 0; roonDoneRun = nil
+        catchUp = CatchUp()
         nieuweRunNaPauze = false; skipPauseUntil = .distantPast
         marks = []
         session?.onEvent = nil   // its late answers are no longer ours (1.0, the code review)
@@ -611,6 +612,7 @@ final class Bridge: ObservableObject {
         heartbeat = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let status = self.store?.status else { return }
+                self.catchUpCheck()
                 // Only when something moved (0.5.0b5: a paused Roon zone wrote the same line every ten seconds for minutes).
                 let regel = "run \(status.number): \(status.writtenMs) ms written; \(self.peer) in run \(self.roonSlice) at \(self.roonPositionMs) ms"
                 guard regel != self.lastHeartbeat else { return }
@@ -618,6 +620,24 @@ final class Bridge: ObservableObject {
                 Log.note(regel)
             }
         }
+    }
+
+    private var catchUp = CatchUp()
+
+    /// A renderer far behind while it plays (AR10, see CatchUp): a fresh slice from where the player is, as at a skip. One
+    /// interruption you can hear, and it is in step again.
+    private func catchUpCheck() {
+        guard isUPnP, phase == .playing, source.state == .playing, Date() > ownUntil, !clockChanging(),
+              let store, let track = source.track, let behind = store.behindMs(slice: roonSlice, at: roonPositionMs) else {
+            catchUp.interrupted(); return
+        }
+        guard catchUp.isDue(slice: roonSlice, positionMs: roonPositionMs, behindMs: behind) else { return }
+        // Its last seconds: the next track begins first, and the next heartbeat looks again.
+        let left = Self.left(of: track, at: source.position())
+        guard left > 15_000 else { return }
+        catchUp.done()
+        Log.note("catch up: \(peer) is \(behind / 1000) s behind while playing — a fresh slice from where \(source.name) is")
+        store.startTrack(.init(info: makeInfo(track), durationMs: left), newRun: true)
     }
 
     /// Whether the last makeInfo found a cover (0.4.0, see lateCover).
