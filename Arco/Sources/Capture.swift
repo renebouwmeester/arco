@@ -33,6 +33,17 @@ final class Capture: @unchecked Sendable {
     private var buffers = 0
     private var soundSeen = false
 
+    /// At rest (AR14, 26 Nov 2026): no IOProc on the input while nothing plays — macOS counts reading the Arco input as
+    /// recording and shows the orange microphone dot for as long as it runs. The first output IO on the Arco device (the
+    /// Music app or Spotify starting to play into it) wakes the capture again, before the player's own notification.
+    private(set) var resting = false
+    /// The device woke the capture, not a player (on the main queue): any app's sound does that — a browser, a chime. The
+    /// bridge counts the thirty seconds again, or the dot would stay on until the Music app next said something.
+    var onDeviceWoke: (() -> Void)?
+    private var runningListener: AudioObjectPropertyListenerBlock?
+    private var wokeAt: Date?
+    private var wakeMark = 0   // the input count at waking (on the capture queue)
+
     /// Starts reading the device's input. Returns nil, or what went wrong.
     func start(device: AudioDeviceID) -> String? {
         stop()
@@ -46,7 +57,7 @@ final class Capture: @unchecked Sendable {
         // Now it keeps trying while capture is wanted, finds the Arco device again by its UID, and after ten failed seconds
         // tells the bridge, which says so.
         watchdog = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            guard let self, self.wanted else { return }
+            guard let self, self.wanted, !self.resting else { return }
             self.lock.lock(); let quiet = Date().timeIntervalSince(self.lastCallback); self.lock.unlock()
             guard quiet > 1.5 || self.procID == nil else { self.failedRestarts = 0; return }
             Log.note("capture: no input for \(String(format: "%.1f", quiet)) s — starting again")
@@ -64,7 +75,52 @@ final class Capture: @unchecked Sendable {
     func stop() {
         wanted = false
         watchdog?.invalidate(); watchdog = nil
+        unlisten()
+        resting = false
         stopProc()
+    }
+
+    /// Nothing plays: let go of the input (the microphone dot goes out) and wait for the device to run again.
+    func rest() {
+        guard wanted, !resting else { return }
+        resting = true
+        stopProc()
+        listen()
+        Log.note("capture: at rest — nothing plays, the Arco input is let go")
+    }
+
+    /// Something plays (or is about to): read the input again. `why` is for the log.
+    func wake(_ why: String) {
+        guard wanted, resting else { return }
+        resting = false
+        unlisten()
+        wokeAt = Date()
+        queue.async { [weak self] in guard let self else { return }; self.wakeMark = self.buffers }
+        if let error = startProc() { Log.note("capture: could not wake (\(error)) — the watchdog tries again") }
+        else { Log.note("capture: awake — \(why)") }
+    }
+
+    private var runningAddress = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                                                            mScope: kAudioObjectPropertyScopeGlobal,
+                                                            mElement: kAudioObjectPropertyElementMain)
+
+    private func listen() {
+        guard runningListener == nil else { return }
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self, self.resting else { return }
+            var running: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            var address = self.runningAddress
+            AudioObjectGetPropertyData(self.device, &address, 0, nil, &size, &running)
+            if running != 0 { self.wake("the Arco device runs (a player starts)"); self.onDeviceWoke?() }
+        }
+        if AudioObjectAddPropertyListenerBlock(device, &runningAddress, .main, block) == noErr { runningListener = block }
+    }
+
+    private func unlisten() {
+        guard let block = runningListener else { return }
+        AudioObjectRemovePropertyListenerBlock(device, &runningAddress, .main, block)
+        runningListener = nil
     }
 
     var isRunning: Bool { procID != nil }
@@ -126,6 +182,12 @@ final class Capture: @unchecked Sendable {
             }
         }
         if firstSound != nil, !soundSeen { soundSeen = true; Log.note("capture: first sound after \(buffers) inputs") }
+        if let woke = wokeAt, let at = firstSound {
+            wokeAt = nil
+            // Sound in the very first frame of the first input after waking: the start was already under way — some of it is lost.
+            let cut = at == 0 && buffers == wakeMark + 1
+            Log.note("capture: after waking, first sound \(String(format: "%.0f", Date().timeIntervalSince(woke) * 1000)) ms later, input \(buffers - wakeMark) frame \(at)\(cut ? " (sound from the first frame: the very start may be cut)" : " (silence before it: nothing lost)")")
+        }
         if buffers == 2000, !soundSeen { Log.note("capture: 2000 inputs and only silence — is anything playing to Arco?") }
         onAudio(pcm, frames, firstSound)
     }

@@ -115,6 +115,8 @@ final class Bridge: ObservableObject {
     private var termSource: DispatchSourceSignal?
     private var roonPositionMs = 0
     private var rateWatch: AudioObjectPropertyListenerBlock?
+    /// AR14: thirty seconds without a playing source and the capture rests (the microphone dot goes out).
+    private var restTimer: Timer?
     private var arcoDevice: AudioDeviceID?
     private var heartbeat: Timer?
     private static let previousOutputKey = "PreviousOutputUID"
@@ -157,6 +159,7 @@ final class Bridge: ObservableObject {
         let holder = storeHolder, capture = capture
         capture.onAudio = { pcm, frames, firstSound in holder.write(pcm, frames, firstSound, rate: capture.rate) }
         capture.onLost = { [weak self] why in Task { @MainActor in self?.fail(why) } }
+        capture.onDeviceWoke = { [weak self] in MainActor.assumeIsolated { self?.restCheck() } }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.turnOff() }
         }
@@ -319,6 +322,7 @@ final class Bridge: ObservableObject {
         }
         arcoDevice = arco
         phase = .waitingForMusic
+        restCheck()
         connection.setStatus("Playing to \(target.name)")
         // The source starts again on Arco; its "playing" begins the session.
         if wasPlaying { source.play() }
@@ -334,6 +338,7 @@ final class Bridge: ObservableObject {
         if let rateWatch, let arcoDevice { AudioDevices.stopWatchingSampleRate(of: arcoDevice, rateWatch) }
         rateWatch = nil
         heartbeat?.invalidate(); heartbeat = nil
+        restTimer?.invalidate(); restTimer = nil
         pendingPause?.cancel(); pendingPause = nil
         roonPositionMs = 0
         roonSlice = 0
@@ -775,9 +780,30 @@ final class Bridge: ObservableObject {
         }
     }
 
+    /// AR14 (26 Nov 2026): reading the Arco input is "recording" to macOS — the orange microphone dot, for as long as Arco
+    /// is on. Thirty seconds with nothing playing and the capture lets go; a player starting wakes it (the device starting
+    /// to run, usually before the player says so — see Capture.rest).
+    private func restCheck() {
+        if music.state == .playing || (Self.spotifyEnabled && spotify.state == .playing) {
+            restTimer?.invalidate(); restTimer = nil
+            capture.wake("\(music.state == .playing ? "the Music app" : "Spotify") plays")
+            return
+        }
+        guard restTimer == nil, capture.isRunning else { return }
+        restTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.restTimer = nil
+                guard self.phase != .off, self.music.state != .playing, !(Self.spotifyEnabled && self.spotify.state == .playing) else { return }
+                self.capture.rest()
+            }
+        }
+    }
+
     private func sourceChanged(_ s: PlayerSource, _ state: SourceState, _ track: SourceTrack?, _ changed: Bool) {
         Log.note("\(s.name.lowercased()): \(state.rawValue)\(changed ? " — \(track?.title ?? "-")" : "")\(s === source ? "" : " (not the source)")")
         guard phase != .switchingOn else { return }   // turnOn chooses the source itself, and pauses it on purpose
+        restCheck()
         if s === music, state == .paused, phase != .off { clockPauseWatch() }
         if isLocal { if s === music { localSourceChanged(state, track, changed) }; return }
         if s === spotify, !Self.spotifyEnabled { return }
