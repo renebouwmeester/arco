@@ -367,6 +367,17 @@ final class SliceStore: @unchecked Sendable {
         return remainingInTrackLocked()
     }
 
+    /// The seconds left of the track that is being written, as the store counts them — only while it is really writing it (not
+    /// around a change, a pause or a new run): for the bridge to hold against Spotify's own position (AR18, a seek).
+    func leftWhileWriting(title: String) -> Double? {
+        lock.lock(); defer { lock.unlock() }
+        guard gate == .writing, pendingRun == nil, let c = current, !c.closed, !c.openEnded,
+              let t = track, t.durationMs > 0, Self.title(t.info) == title else { return nil }
+        // Per track what counts is the slice: its length is in the header the renderer has.
+        guard perTrack else { return remainingInTrackLocked() }
+        return Self.title(c.info) == title ? Double(c.frames - c.written) / c.rate : nil
+    }
+
     private func remainingInTrackLocked() -> Double? {
         guard let c = current, let t = track else { return nil }
         let end = trackStart + Int(Double(t.durationMs) / 1000 * c.rate)

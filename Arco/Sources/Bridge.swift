@@ -155,6 +155,15 @@ final class Bridge: ObservableObject {
                 }
             }
         }
+        // A seek within a Spotify track (AR18), every two seconds while Spotify plays into a session.
+        Task { @MainActor [weak self] in
+            while true {
+                try? await Task.sleep(for: .seconds(2))
+                guard let self else { return }
+                // No answer: Spotify is stuck, and each question can hold the main thread for seconds — half a minute's rest.
+                if await self.seekCheck() == false { try? await Task.sleep(for: .seconds(30)) }
+            }
+        }
         formats.deviceRate = { [weak self] in Int(self?.capture.rate ?? 0) }
         let holder = storeHolder, capture = capture
         capture.onAudio = { pcm, frames, firstSound in holder.write(pcm, frames, firstSound, rate: capture.rate) }
@@ -1243,7 +1252,8 @@ final class Bridge: ObservableObject {
         case .waitingForMusic:
             Task { await startSession() }
         case .playing, .paused, .starting:
-            if let track = s.track { store?.startTrack(.init(info: makeInfo(track), durationMs: track.durationMs), newRun: true) }
+            // What is left of it, not its whole length: the other app can go on halfway a track (AR18).
+            if let track = s.track { store?.startTrack(.init(info: makeInfo(track), durationMs: Self.left(of: track, at: s.position())), newRun: true) }
             // Not a resume of the old run (16 Nov 2026, the KEF: a Spotify play during a Music pause — the renderer played its
             // buffer of the paused Music track first, as with a skip during a pause): the new run's own play replaces it.
             // The run began with newRun above, and a new run is played into the zone by itself (sliceStarted) — Roon or renderer.
@@ -1299,6 +1309,54 @@ final class Bridge: ObservableObject {
             self.store?.setRemaining(ms: left)
             Log.note("length: \(t.title) — \(t.durationMs / 1000) s, \(left / 1000) s left")
         }
+    }
+
+    // MARK: - A seek in Spotify (AR18, 24 Dec 2026)
+
+    /// When the last fresh slice after a seek began: not one after the other while someone drags the slider.
+    private var seekSliceAt = Date.distantPast
+
+    /// How much longer (or shorter) the store thinks this track lasts than Spotify does, in seconds. Nil: nothing to compare now.
+    /// `answered` is false when Spotify didn't answer.
+    private func seekOffset() -> (off: Double, at: Double, answered: Bool)? {
+        guard source === spotify, phase == .playing, spotify.state == .playing, session != nil, let track = spotify.track,
+              track.durationMs > 0, let kept = store?.leftWhileWriting(title: track.title) else { return nil }
+        guard let now = spotify.whereNow() else { return (0, 0, false) }
+        guard now.id == track.id || !track.id.hasPrefix("spotify:") else { return nil }   // Spotify is on the next one already
+        // At its end and back at the start: a repeat, not a seek (SpotifyWatcher.checkRepeat says so itself).
+        if kept < 4, now.seconds < 5 { return nil }
+        return (kept - (Double(track.durationMs) / 1000 - now.seconds), now.seconds, true)
+    }
+
+    /// Spotify says nothing Arco can count on when someone moves its slider, and Arco counted on from the old position: after a
+    /// seek ahead the next natural change came "too early", was taken for a skip, and cost a stop and a fresh start (KEF, 16 Nov
+    /// 2026: ~5 s of silence). So what the store has left of the track is held against what Spotify has left. More than three
+    /// seconds apart, twice in a row (half a second between — not a reading halfway a change): a seek.
+    /// - Runs (Roon): the rest of the track is set again, nothing else — the music goes on, the seek is heard after Roon's lag.
+    /// - Per track (UPnP, OpenHome): the renderer has the old length already, so a fresh slice from here, as at a skip.
+    /// False: Spotify doesn't answer.
+    private func seekCheck() async -> Bool {
+        guard let first = seekOffset() else { return true }
+        guard first.answered else { return false }
+        guard abs(first.off) > 3 else { return true }
+        try? await Task.sleep(for: .milliseconds(500))
+        guard let again = seekOffset() else { return true }
+        guard again.answered else { return false }
+        guard abs(again.off - first.off) < 1, let track = spotify.track, let store else { return true }
+        let left = track.durationMs - Int(again.at * 1000)
+        let what = String(format: "seek: %@ at %.1f s — %.1f s %@ than counted", track.title, again.at, abs(again.off), again.off > 0 ? "less left" : "more left")
+        if !store.perTrack {
+            store.setRemaining(ms: left)
+            Log.note("\(what); the rest is \(left / 1000) s, the run goes on")
+        } else {
+            // Its last seconds: the next track is about to begin and brings its own slice.
+            guard left > 5000, Date().timeIntervalSince(seekSliceAt) > 5 else { return true }
+            seekSliceAt = Date()
+            Log.note("\(what); a fresh slice of \(left / 1000) s from here")
+            store.startTrack(.init(info: makeInfo(track), durationMs: left), newRun: true)
+        }
+        spotify.seeked()
+        return true
     }
 
     // MARK: - Per track (UPnP, see Slices.swift)

@@ -111,6 +111,20 @@ final class SpotifyWatcher: PlayerSource {
         return Double(text.replacingOccurrences(of: ",", with: ".")) ?? 0
     }
 
+    /// The track and the position in one answer, for the seek check (AR18). Nil when Spotify doesn't answer — `position` says 0
+    /// then, which would look like a seek back to the start.
+    func whereNow() -> (id: String, seconds: Double)? {
+        guard Self.isRunning, let text = AppleScript.run("""
+            tell application "Spotify" to return (id of current track) & linefeed & (player position as string)
+            """)?.stringValue else { return nil }
+        let lines = text.components(separatedBy: "\n")
+        guard lines.count == 2, let at = Double(lines[1].replacingOccurrences(of: ",", with: ".")) else { return nil }
+        return (lines[0], at)
+    }
+
+    /// After a seek the track ends at another moment: the check for a repeat is set again.
+    func seeked() { watchForRepeat() }
+
     /// Spotify's repeat is on — one or all, its AppleScript doesn't say which.
     var repeating: Bool {
         Self.isRunning && AppleScript.run(#"tell application "Spotify" to get repeating"#)?.booleanValue == true
