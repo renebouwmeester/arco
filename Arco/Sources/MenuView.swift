@@ -152,6 +152,10 @@ struct MenuView: View {
                         RendererRow(name: r.name, selected: selected, line: selected && bridge.isOn ? playingLine : nil) {
                             model.select(r)
                         }
+                        if selected, bridge.offersSpotifyStream(r) {
+                            SpotifyRow(renderer: r, bridge: bridge)
+                                .padding(.leading, 26).padding(.bottom, 4)
+                        }
                     }
                 }
             }
@@ -318,6 +322,25 @@ private struct RateRow: View {
         Picker(selection: Binding(get: { bridge.isFixed(zone.name) }, set: { bridge.setFixed($0, for: zone.name) })) {
             Text("Follow Each Track (Bit-Perfect)").tag(false)
             Text("Fixed 96 kHz (No Rate Switches)").tag(true)
+        } label: {
+            Image(systemName: "waveform").foregroundStyle(.secondary).font(.callout)
+        }
+        .pickerStyle(.menu)
+        .controlSize(.small)
+        .font(.callout)
+        .fixedSize()
+    }
+}
+
+/// Spotify to the chosen renderer (AR12): each track with its title, or one stream without a seam.
+private struct SpotifyRow: View {
+    let renderer: UPnPRenderer
+    @ObservedObject var bridge: Bridge
+
+    var body: some View {
+        Picker(selection: Binding(get: { bridge.spotifyStream.contains(renderer.id) }, set: { bridge.setSpotifyStream($0, for: renderer) })) {
+            Text("Spotify: Per Track (Shows Each Title)").tag(false)
+            Text("Spotify: As One Stream (Gapless)").tag(true)
         } label: {
             Image(systemName: "waveform").foregroundStyle(.secondary).font(.callout)
         }

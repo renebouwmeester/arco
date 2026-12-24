@@ -310,8 +310,13 @@ final class Bridge: ObservableObject {
         let s = SliceStore(directory: directory)
         // A slice per track for a UPnP renderer (see Slices.swift) — unless it refused SetNext before: then the runs, one stream
         // per rate that it simply plays on (22 Oct 2026: HQPlayer answers SetNext with a 400). OpenHome always per track.
-        if case .upnp(let r) = target { s.perTrack = r.openHome != nil || !Self.runsOnly.contains(r.id) } else { s.perTrack = false }
-        if case .upnp(let r) = target, !s.perTrack { Log.note("upnp: \(r.name) refused SetNext before — the runs, one stream per rate") }
+        s.perTrack = perTrackNow
+        if case .upnp(let r) = target, !s.perTrack {
+            Log.note("upnp: \(r.name) \(Self.runsOnly.contains(r.id) ? "refused SetNext before — the runs, one stream per rate" : "gets Spotify as one stream (chosen in the menu)")")
+        }
+        // Spotify as one stream, now or after a change of source: a run stays below 2 GB (see SliceStore.runBytes). Not for the runs a
+        // renderer without SetNext gets: those play as they are, at 192 kHz too (2 GB is half an hour there).
+        if case .upnp(let r) = target, !Self.runsOnly.contains(r.id) { s.runBytes = SliceStore.signedLimit }
         if case .upnp(let r) = target { s.maxRate = r.maxRate; s.peer = "the renderer" }
         // OpenHome: WAV without a length while a slice grows (9 Nov 2026, a tester's Linn) — see SliceStore.zonderLengte.
         if case .upnp(let r) = target, r.openHome != nil {
@@ -1250,8 +1255,10 @@ final class Bridge: ObservableObject {
         }
         switch phase {
         case .waitingForMusic:
+            store?.setPerTrack(perTrackNow)
             Task { await startSession() }
         case .playing, .paused, .starting:
+            store?.setPerTrack(perTrackNow)   // Spotify as one stream, Music per track (AR12)
             // What is left of it, not its whole length: the other app can go on halfway a track (AR18).
             if let track = s.track { store?.startTrack(.init(info: makeInfo(track), durationMs: Self.left(of: track, at: s.position())), newRun: true) }
             // Not a resume of the old run (16 Nov 2026, the KEF: a Spotify play during a Music pause — the renderer played its
@@ -1357,6 +1364,45 @@ final class Bridge: ObservableObject {
         }
         spotify.seeked()
         return true
+    }
+
+    // MARK: - Spotify as one stream (AR12, 24 Dec 2026)
+
+    /// The renderers (by UDN, remembered) that get Spotify as one stream. Spotify names its next track only when it begins it; per
+    /// track that late next is just too late for some renderers (the KEF, 16 Nov 2026: a tiny gap at every change). One stream has
+    /// no seams at all — Spotify is always 44.1 kHz — but a renderer can't be told a new title halfway a stream: it keeps the
+    /// first one, and its time runs on. So it is a choice, per track by default. The Music app stays per track.
+    @Published private(set) var spotifyStream = Set(UserDefaults.standard.stringArray(forKey: "SpotifyOneStream") ?? [])
+
+    /// Whether the menu offers it: UPnP AV with SetNext (OpenHome is per track always, a renderer without SetNext gets runs always).
+    func offersSpotifyStream(_ r: UPnPRenderer) -> Bool {
+        Self.spotifyEnabled && r.openHome == nil && !Self.runsOnly.contains(r.id)
+            && NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.spotify.client") != nil
+    }
+
+    func setSpotifyStream(_ on: Bool, for r: UPnPRenderer) {
+        guard spotifyStream.contains(r.id) != on else { return }
+        if on { spotifyStream.insert(r.id) } else { spotifyStream.remove(r.id) }
+        UserDefaults.standard.set(spotifyStream.sorted(), forKey: "SpotifyOneStream")
+        Log.note("spotify: \(r.name) — \(on ? "as one stream" : "per track")")
+        // Playing there now: on from here the new way, as at a skip.
+        guard case .upnp(let now) = target, now.id == r.id, source === spotify, let store, let track = spotify.track else { return }
+        switch phase {
+        case .playing, .paused:
+            store.setPerTrack(perTrackNow)
+            store.startTrack(.init(info: makeInfo(track), durationMs: Self.left(of: track, at: spotify.position())), newRun: true)
+            if phase == .paused { nieuweRunNaPauze = true }
+        case .waitingForMusic:
+            store.setPerTrack(perTrackNow)
+        default: break   // starting: from the next start on
+        }
+    }
+
+    /// A slice per track for the target and the source of now — or the runs: Roon, a renderer that refused SetNext, Spotify as one stream.
+    private var perTrackNow: Bool {
+        guard case .upnp(let r) = target else { return false }
+        if r.openHome != nil { return true }
+        return !Self.runsOnly.contains(r.id) && !(source === spotify && spotifyStream.contains(r.id))
     }
 
     // MARK: - Per track (UPnP, see Slices.swift)

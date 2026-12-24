@@ -158,10 +158,31 @@ final class SliceStore: @unchecked Sendable {
 
     // MARK: - From the bridge (main)
 
+    /// One slice per track, or runs — changed within a session (AR12: Spotify as one stream, the Music app per track on the same
+    /// renderer). What was being written was cut the other way, so it goes; the new track (`startTrack`, newRun) follows at once.
+    func setPerTrack(_ on: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        guard perTrack != on else { return }
+        if let c = current { drop(c); current = nil }
+        if let q = queued { remove(q.slice); queued = nil }
+        pendingRun = nil; overflow = Data()
+        perTrack = on
+    }
+
     /// How many frames a run can hold at `rate`: three hours, or as long as a WAV can be (its length is a 32-bit field —
     /// about an hour at 192 kHz).
     static func capacity(_ rate: Double) -> Int {
         min(Int(runHours * 3600 * rate), (Int(UInt32.max) - 36) / bytesPerFrame)
+    }
+    /// The most bytes a run may have for this renderer, header included; nil is what a WAV can say (4 GB). Spotify as one stream
+    /// (AR12, 24 Dec 2026): the KEF read a run of three hours as 2:15:15 — exactly 2^31 bytes — so a run ends below that, between
+    /// two tracks, and the next one takes over (startTrack).
+    var runBytes: Int?
+    static let signedLimit = Int(Int32.max)
+    /// How many frames a new run gets at `rate` (runs only; per track a slice has its track's length).
+    private func runFrames(_ rate: Double) -> Int {
+        let most = Self.capacity(rate)
+        return runBytes.map { max(1, min(most, ($0 - 44) / Self.bytesPerFrame)) } ?? most
     }
     /// A slice's length, never more than a WAV can say (1.0, 15 Nov 2026 — the code review): per track there was no cap, and a
     /// track longer than ~62 min at 192 kHz (~31 min at 384) made `wavHeader` trap on UInt32 — Arco crashed with the system
@@ -651,7 +672,7 @@ final class SliceStore: @unchecked Sendable {
                     c.rate = rate
                     c.written = converted.count / Self.bytesPerFrame
                     c.rateSince = c.written
-                    c.frames = perTrack ? Self.capped(Int(Double(c.frames) / old * rate), rate) : Self.capacity(rate)
+                    c.frames = perTrack ? Self.capped(Int(Double(c.frames) / old * rate), rate) : runFrames(rate)
                     Log.note("runs: \(c.number) — rate \(Int(old)) → \(Int(rate)) before \(peer) had it: \(c.ms(c.written)) ms converted, it goes on")
                     continue
                 }
@@ -723,7 +744,7 @@ final class SliceStore: @unchecked Sendable {
         let lengthUnknown = perTrack && p.track.durationMs <= 0
         let waiting = perTrack && overflowRate == rate ? overflow.count / Self.bytesPerFrame : 0
         let frames = perTrack && !lengthUnknown
-            ? Self.capped(Int(Double(p.track.durationMs) / 1000 * rate) + waiting, rate) : Self.capacity(rate)
+            ? Self.capped(Int(Double(p.track.durationMs) / 1000 * rate) + waiting, rate) : lengthUnknown ? Self.capacity(rate) : runFrames(rate)
         let s = Slice(number: counter, path: "/stream/\(session)-\(counter).\(ext)", rate: rate,
                       frames: frames, info: p.track.info, follows: p.follows, directory: directory)
         s.openEnded = lengthUnknown
