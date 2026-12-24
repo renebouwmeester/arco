@@ -1,6 +1,7 @@
 // Arco — the virtual output. An AudioServerPlugIn with one stereo output and one stereo input: what an app plays to the
 // output comes back, sample for sample, from the input, on the same clock. Arco's menu bar app reads that input and sends
-// it to Roon. Nothing else happens here: no volume, no processing, no network.
+// it to Roon. Nothing else happens here: no volume, no processing, no network — but one switch: other apps can be kept
+// out of the music (see "Only these apps").
 //
 // Written from AudioServerPlugIn.h (not derived from BlackHole). One file, as small as it can be: every change here
 // costs an install with an administrator password and a restart of coreaudiod.
@@ -17,6 +18,7 @@
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <string.h>
 
@@ -46,6 +48,42 @@ static Float64 gTicksPerFrame = 0;
 static UInt64  gAnchorHost = 0;
 static UInt64  gTick = 0;
 
+// MARK: - Only these apps (AR9, 24 Dec 2026)
+// A property of our own on the device, a string: the bundle IDs that may be heard, with commas between ("com.apple.Music,…"); empty,
+// as it starts, is everyone. An ID covers its helpers too (com.spotify.client → com.spotify.client.helper). The names come from
+// Arco, not from here: another player needs no new driver. The host gives each client's own buffer before the mix (ProcessOutput);
+// a client not on the list gets silence there. What is on the list isn't touched: sample for sample what the app played.
+#define kPropertyOnly 'only'
+#define kClients 256
+typedef struct { bool used; UInt32 id; CFStringRef bundle; } Client;
+static Client gClients[kClients];          // under gLock
+static CFStringRef gOnly = NULL;           // under gLock; NULL is everyone
+// For the IO thread, which may not wait for a lock: the client IDs to silence, each + 1 (0 is an empty place).
+static _Atomic UInt64 gSilenced[kClients];
+
+static bool mayBeHeard(CFStringRef bundle) {
+    if (!gOnly || CFStringGetLength(gOnly) == 0) return true;
+    if (!bundle) return false;
+    bool heard = false;
+    CFArrayRef ids = CFStringCreateArrayBySeparatingStrings(NULL, gOnly, CFSTR(","));
+    if (!ids) return true;
+    for (CFIndex i = 0; i < CFArrayGetCount(ids) && !heard; i++) {
+        CFStringRef id = CFArrayGetValueAtIndex(ids, i);
+        CFIndex n = CFStringGetLength(id);
+        heard = n > 0 && CFStringHasPrefix(bundle, id) && (CFStringGetLength(bundle) == n || CFStringGetCharacterAtIndex(bundle, n) == '.');
+    }
+    CFRelease(ids);
+    return heard;
+}
+// Under gLock.
+static void decide(UInt32 i) {
+    atomic_store(&gSilenced[i], gClients[i].used && !mayBeHeard(gClients[i].bundle) ? (UInt64)gClients[i].id + 1 : 0);
+}
+static bool isSilenced(UInt32 client) {
+    for (UInt32 i = 0; i < kClients; i++) if (atomic_load_explicit(&gSilenced[i], memory_order_relaxed) == (UInt64)client + 1) return true;
+    return false;
+}
+
 static bool rateIsValid(Float64 r) { for (UInt32 i = 0; i < kRateCount; i++) if (kRates[i] == r) return true; return false; }
 static void recompute(void) { gTicksPerFrame = gTicksPerSecond / gRate; }
 static void anchor(void) { gAnchorHost = mach_absolute_time(); gTick = 0; recompute(); memset(gRing, 0, sizeof(gRing)); gWriteEnd = 0; }
@@ -64,8 +102,8 @@ static ULONG Release(void *driver);
 static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef host);
 static OSStatus CreateDevice(AudioServerPlugInDriverRef driver, CFDictionaryRef d, const AudioServerPlugInClientInfo *c, AudioObjectID *o) { return kAudioHardwareUnsupportedOperationError; }
 static OSStatus DestroyDevice(AudioServerPlugInDriverRef driver, AudioObjectID o) { return kAudioHardwareUnsupportedOperationError; }
-static OSStatus AddDeviceClient(AudioServerPlugInDriverRef driver, AudioObjectID o, const AudioServerPlugInClientInfo *c) { return noErr; }
-static OSStatus RemoveDeviceClient(AudioServerPlugInDriverRef driver, AudioObjectID o, const AudioServerPlugInClientInfo *c) { return noErr; }
+static OSStatus AddDeviceClient(AudioServerPlugInDriverRef driver, AudioObjectID o, const AudioServerPlugInClientInfo *c);
+static OSStatus RemoveDeviceClient(AudioServerPlugInDriverRef driver, AudioObjectID o, const AudioServerPlugInClientInfo *c);
 static OSStatus PerformConfigChange(AudioServerPlugInDriverRef driver, AudioObjectID o, UInt64 action, void *info);
 static OSStatus AbortConfigChange(AudioServerPlugInDriverRef driver, AudioObjectID o, UInt64 action, void *info) { return noErr; }
 static Boolean HasProperty(AudioServerPlugInDriverRef driver, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a);
@@ -113,6 +151,29 @@ static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInH
     mach_timebase_info_data_t tb; mach_timebase_info(&tb);
     gTicksPerSecond = 1e9 * (Float64)tb.denom / (Float64)tb.numer;
     pthread_mutex_lock(&gLock); recompute(); pthread_mutex_unlock(&gLock);
+    return noErr;
+}
+
+// A client more than there are places (never seen): it is heard.
+static OSStatus AddDeviceClient(AudioServerPlugInDriverRef driver, AudioObjectID o, const AudioServerPlugInClientInfo *c) {
+    if (!c) return kAudioHardwareIllegalOperationError;
+    pthread_mutex_lock(&gLock);
+    for (UInt32 i = 0; i < kClients; i++) if (!gClients[i].used) {
+        gClients[i] = (Client){ true, c->mClientID, c->mBundleID ? CFStringCreateCopy(NULL, c->mBundleID) : NULL };
+        decide(i); break;
+    }
+    pthread_mutex_unlock(&gLock);
+    return noErr;
+}
+static OSStatus RemoveDeviceClient(AudioServerPlugInDriverRef driver, AudioObjectID o, const AudioServerPlugInClientInfo *c) {
+    if (!c) return kAudioHardwareIllegalOperationError;
+    pthread_mutex_lock(&gLock);
+    for (UInt32 i = 0; i < kClients; i++) if (gClients[i].used && gClients[i].id == c->mClientID) {
+        if (gClients[i].bundle) CFRelease(gClients[i].bundle);
+        gClients[i] = (Client){ false, 0, NULL };
+        decide(i); break;
+    }
+    pthread_mutex_unlock(&gLock);
     return noErr;
 }
 
@@ -180,6 +241,19 @@ static OSStatus property(AudioObjectID o, const AudioObjectPropertyAddress *a, U
         case kAudioDevicePropertyPreferredChannelsForStereo: { UInt32 channels[2] = { 1, 2 }; LIST(UInt32, channels, 2); }
         case kAudioDevicePropertyZeroTimeStampPeriod: SCALAR(UInt32, kPeriod);
         case kAudioDevicePropertyClockIsStable: SCALAR(UInt32, 1);
+        case kAudioObjectPropertyCustomPropertyInfoList: {
+            const AudioServerPlugInCustomPropertyInfo own = { kPropertyOnly, kAudioServerPlugInCustomPropertyDataTypeCFString, kAudioServerPlugInCustomPropertyDataTypeNone };
+            LIST(AudioServerPlugInCustomPropertyInfo, &own, 1);
+        }
+        case kPropertyOnly: {
+            // A copy: whoever asks releases it.
+            CFStringRef now = NULL;
+            if (out) {
+                if (space < sizeof(CFStringRef)) return kAudioHardwareBadPropertySizeError;
+                pthread_mutex_lock(&gLock); now = gOnly ? CFRetain(gOnly) : CFSTR(""); pthread_mutex_unlock(&gLock);
+            }
+            SCALAR(CFStringRef, now);
+        }
         }
         break;
     }
@@ -227,7 +301,8 @@ static OSStatus IsPropertySettable(AudioServerPlugInDriverRef driver, AudioObjec
     if (!a || !out) return kAudioHardwareIllegalOperationError;
     if (!HasProperty(driver, o, pid, a)) return kAudioHardwareUnknownPropertyError;
     switch (a->mSelector) {
-    case kAudioDevicePropertyNominalSampleRate: *out = o == kObjDevice; break;
+    case kAudioDevicePropertyNominalSampleRate:
+    case kPropertyOnly: *out = o == kObjDevice; break;
     case kAudioStreamPropertyIsActive:
     case kAudioStreamPropertyVirtualFormat:
     case kAudioStreamPropertyPhysicalFormat: *out = o == kObjStream || o == kObjStreamIn; break;
@@ -259,6 +334,18 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
     if (o == kObjDevice && a->mSelector == kAudioDevicePropertyNominalSampleRate) {
         if (size < sizeof(Float64)) return kAudioHardwareBadPropertySizeError;
         return requestRate(*(const Float64 *)in);
+    }
+    if (o == kObjDevice && a->mSelector == kPropertyOnly) {
+        if (size < sizeof(CFStringRef)) return kAudioHardwareBadPropertySizeError;
+        CFStringRef asked = *(const CFStringRef *)in;
+        if (!asked || CFGetTypeID(asked) != CFStringGetTypeID()) return kAudioHardwareIllegalOperationError;
+        CFStringRef copy = CFStringCreateCopy(NULL, asked);
+        pthread_mutex_lock(&gLock);
+        CFStringRef old = gOnly; gOnly = copy;
+        for (UInt32 i = 0; i < kClients; i++) decide(i);
+        pthread_mutex_unlock(&gLock);
+        if (old) CFRelease(old);
+        return noErr;
     }
     if ((o == kObjStream || o == kObjStreamIn) && a->mSelector == kAudioStreamPropertyIsActive) {
         if (size < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
@@ -310,8 +397,8 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef driver, AudioObjectI
 }
 
 static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID o, UInt32 client, UInt32 op, Boolean *will, Boolean *inPlace) {
-    // Take the mix (into the ring) and deliver the input (from the ring); nothing else.
-    *will = op == kAudioServerPlugInIOOperationWriteMix || op == kAudioServerPlugInIOOperationReadInput;
+    // Silence a client that is kept out, take the mix (into the ring) and deliver the input (from the ring); nothing else.
+    *will = op == kAudioServerPlugInIOOperationProcessOutput || op == kAudioServerPlugInIOOperationWriteMix || op == kAudioServerPlugInIOOperationReadInput;
     *inPlace = true;
     return noErr;
 }
@@ -321,7 +408,9 @@ static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef driver, AudioObject
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID o, AudioObjectID s, UInt32 client, UInt32 op, UInt32 n, const AudioServerPlugInIOCycleInfo *c, void *main, void *secondary) {
     if (!main || n == 0) return noErr;
     Float32 *buffer = main;
-    if (op == kAudioServerPlugInIOOperationWriteMix && s == kObjStream) {
+    if (op == kAudioServerPlugInIOOperationProcessOutput && s == kObjStream) {
+        if (isSilenced(client)) memset(buffer, 0, n * 2 * sizeof(Float32));
+    } else if (op == kAudioServerPlugInIOOperationWriteMix && s == kObjStream) {
         Float64 t0 = c->mOutputTime.mSampleTime;
         // A gap (1.0, 15 Nov 2026 — the code review): the output client stopped and started again while Arco's own capture kept
         // the device running, so the ring was never cleared. Frames between the old end and t0 were never written, yet they

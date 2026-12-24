@@ -302,6 +302,7 @@ final class Bridge: ObservableObject {
         if let current = AudioDevices.defaultOutput, current != arco, let uid = AudioDevices.uid(of: current) {
             UserDefaults.standard.set(uid, forKey: Self.previousOutputKey)
         }
+        tellDriver()   // before the output changes: another app is never in it (AR9)
         AudioDevices.setDefaultOutput(arco)
         // The rate: Spotify plays 44.1; for the Music app it follows each track once the session runs (TrackClock).
         if let rate = source.preferredRate { AudioDevices.setSampleRate(rate, of: arco) }
@@ -620,6 +621,24 @@ final class Bridge: ObservableObject {
                 Log.note(regel)
             }
         }
+    }
+
+    /// Other apps kept out of the music (AR9, 24 Dec 2026): the driver silences every app but the players before the mix, so a video or
+    /// a message sound doesn't land in the stream, and the music stays bit-perfect while another app plays. Off by default: what
+    /// is kept out isn't heard anywhere while the Mac plays to Arco.
+    static let onlyPlayersKey = "OnlyPlayers"
+    @Published private(set) var onlyPlayers = UserDefaults.standard.bool(forKey: Bridge.onlyPlayersKey)
+
+    func setOnlyPlayers(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: Self.onlyPlayersKey)
+        onlyPlayers = on
+        if isOn { tellDriver() }
+    }
+
+    private func tellDriver() {
+        guard AudioDevices.canKeepOthersOut else { return }
+        let heard = AudioDevices.letHear(only: onlyPlayers ? ["com.apple.Music", "com.spotify.client"] : [])
+        Log.note("driver: heard — \(heard.map { $0.isEmpty ? "every app" : $0 } ?? "the driver didn't take it")")
     }
 
     private var catchUp = CatchUp()

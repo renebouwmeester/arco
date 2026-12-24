@@ -9,6 +9,32 @@ enum AudioDevices {
     /// The Arco device, if the driver is installed.
     static var arco: AudioDeviceID? { device(uid: arcoUID) }
 
+    /// The Arco driver's own property 'only' (AR9, see ArcoDriver.c): the bundle IDs that may be heard, commas between; empty is
+    /// everyone. A driver from before 1.1 doesn't have it.
+    private static var onlyAddress: AudioObjectPropertyAddress {
+        .init(mSelector: 0x6F6E_6C79, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    }
+    static var canKeepOthersOut: Bool {
+        guard let arco else { return false }
+        var address = onlyAddress
+        return AudioObjectHasProperty(arco, &address)
+    }
+    /// What the driver says afterwards; nil when it can't.
+    @discardableResult
+    static func letHear(only ids: [String]) -> String? {
+        guard canKeepOthersOut, let arco else { return nil }
+        var address = onlyAddress
+        let list = ids.joined(separator: ",") as CFString
+        let took = withUnsafePointer(to: Unmanaged.passUnretained(list)) {
+            AudioObjectSetPropertyData(arco, &address, 0, nil, UInt32(MemoryLayout<Unmanaged<CFString>>.size), $0)
+        }
+        guard took == noErr else { return nil }
+        var now: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(arco, &address, 0, nil, &size, &now) == noErr else { return nil }
+        return now?.takeRetainedValue() as String?
+    }
+
     static func device(uid: String) -> AudioDeviceID? {
         var cfUID = uid as CFString
         var id = AudioDeviceID(kAudioObjectUnknown)

@@ -64,6 +64,11 @@ struct MenuView: View {
             VStack(alignment: .leading, spacing: 6) {
                 LoginItemToggle()
                 RateInMenuBarToggle()
+                // Only with a driver that can (1.1).
+                if AudioDevices.canKeepOthersOut {
+                    SettingRow(title: "Only Music and Spotify",
+                               isOn: Binding(get: { bridge.onlyPlayers }, set: { bridge.setOnlyPlayers($0) }))
+                }
             }
             Divider()
             VStack(alignment: .leading, spacing: 0) {
