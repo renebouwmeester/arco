@@ -94,6 +94,12 @@ final class Bridge: ObservableObject {
     private var marks: [(number: Int, ms: Int, info: JSON)] = []
     /// Until when Roon's pause / play events are our own doing.
     private var ownUntil = Date.distantPast
+    /// Until when Roon's "playing" or "unpaused" answers a play Arco asked for itself. Apart from ownUntil, which a pause from Roon
+    /// also sets: a Play within three seconds of it was taken for Arco's own (GitHub #3).
+    private var ownPlayUntil = Date.distantPast
+    /// The window of ownUntil that a Play in Roon opened: as long as Arco has asked for nothing since, a pause in it is the
+    /// listener's (25 Dec 2026: a pause 1.5–2 s after Play never reached the Music app, which played on).
+    private var listenerPlayUntil = Date.distantPast
     /// The clock per track (0.3.0): the Music app never changes the rate itself — Arco does (see TrackClock).
     private let clock = TrackClock()
     /// The Music app's own log of the formats it sets up (0.3.3, see FormatLog) — first source of a track's rate.
@@ -541,6 +547,7 @@ final class Bridge: ObservableObject {
             // The run before it (frozen, or cut) goes now: its waiting downloader in Roon would hold the zone's bandwidth.
             self.store?.forget(before: slice.number)
             self.ownUntil = Date().addingTimeInterval(3)
+            self.ownPlayUntil = self.ownUntil
             // Per track, a slice that goes on from the one before it gets here only when the renderer couldn't go on in it by
             // itself: a new start, never gapless — said for the transition meter (4 Nov 2026, 18:52:30: the Klimax buffered
             // 2 s between its polls, and the verdict said seamless).
@@ -684,6 +691,14 @@ final class Bridge: ObservableObject {
         return AudioInputSession.info(title: track.title, artist: track.artist, album: track.album, imageURL: imageURL)
     }
 
+    /// Play in Roon (or on the renderer) after a pause: the source goes on.
+    private func listenerResumed() {
+        ownUntil = Date().addingTimeInterval(3)
+        listenerPlayUntil = ownUntil
+        phase = .playing
+        source.play()
+    }
+
     private func roonEvent(_ event: AudioInputSession.Event) {
         let own = Date() < ownUntil
         if case .time = event {} else { Log.note("\(isUPnP ? "renderer" : "roon"): \(event)\(own ? " (ours)" : "")") }
@@ -692,7 +707,10 @@ final class Bridge: ObservableObject {
         switch event {
         case .playing(let track):
             guard let n = Int(track), n >= roonSlice else { return }
-            if n > roonSlice { roonSlice = n; roonPositionMs = 0; roonTimeAt = Date(); movedOn(to: n) }
+            if n > roonSlice { roonSlice = n; roonPositionMs = 0; roonTimeAt = Date(); movedOn(to: n); return }
+            // Play soon after a pause (GitHub #3): up to about five seconds Roon still holds the zone and says "playing" again
+            // for the same run; later it says "unpaused" (25 Dec 2026, the Ellipse: 3.6 and 4.3 s playing, from 6.6 s unpaused).
+            if phase == .paused, Date() >= ownPlayUntil { listenerResumed() }
         case .time(let track, let ms):
             guard let n = Int(track), n >= roonSlice else { return }
             roonSlice = n
@@ -717,11 +735,17 @@ final class Bridge: ObservableObject {
                 Log.note("roon: paused on run \(track), the one the skip dropped — the Music app plays on")
                 return
             }
-            if !own { ownUntil = Date().addingTimeInterval(3); source.pause() }
+            if !own || ownUntil == listenerPlayUntil {
+                ownUntil = Date().addingTimeInterval(3)
+                source.pause()
+                // Nothing of the pause in the run: Arco wrote on, and Roon played a silence as long as the pause some seconds
+                // after Play (25 Dec 2026, measured in the run: 1.9 to 11.1 s).
+                store?.pauseWriting()
+            }
             phase = .paused
         case .unpaused(let track):
             guard current(track) else { return }
-            if !own { ownUntil = Date().addingTimeInterval(3); source.play() }
+            if !own || (phase == .paused && Date() >= ownPlayUntil) { listenerResumed() }
             phase = .playing
         case .stopped(let track):
             // Roon stops a zone five seconds into a pause; a stop while playing is the user's.
@@ -950,6 +974,8 @@ final class Bridge: ObservableObject {
                     if coverMissing { lateCover(track) }
                 }
             }
+            // Paused from Roon: again now that the source has stopped, for a pause that fell in a silent moment of the music.
+            if state != .playing, phase == .paused { store?.pauseWriting() }
             if state != .playing, phase == .playing {
                 // The run closes at once — whatever silence Music leaves is not written. Roon pauses 0.2 s later, unless
                 // Music plays again by then or the rate changes around it: then it was Music changing the clock (~1.2 s;
@@ -1648,6 +1674,7 @@ final class Bridge: ObservableObject {
     private func roonControl(_ control: String) {
         guard let session else { return }
         ownUntil = Date().addingTimeInterval(3)
+        if control == "play" { ownPlayUntil = ownUntil }
         session.control(control)
     }
 
